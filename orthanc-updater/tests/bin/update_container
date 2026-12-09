@@ -1,0 +1,6 @@
+#!/bin/bash
+# Fake Unraid update_container: recreate from template ref; FAKE_BREAK=<name> makes the new version crash.
+F="$FAKE"; c="$1"; d="$F/containers/$c"; e=$(cat "$d/ref" | tr '/:' '__')
+cat "$F/tags/$e" > "$d/image"; echo running > "$d/status"
+[[ "${FAKE_BREAK:-}" == "$c" ]] && echo exited > "$d/status"
+echo "update_container $c" >> "$F/calls"

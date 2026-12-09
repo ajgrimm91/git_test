@@ -1,0 +1,18 @@
+#!/bin/bash
+# Forced command for Hermes's SSH key on orthanc. Hermes gets no shell: only these commands.
+#   status | report | approve <app> | release <app>
+# authorized_keys line (one line):
+#   restrict,from="<ecthelion tailnet IP>",command="/boot/config/plugins/orthanc-updater/hermes-gate" ssh-ed25519 AAAA... hermes@ecthelion
+set -u
+UPDATER="${ORTHANC_UPDATER_BIN:-/boot/config/plugins/orthanc-updater/orthanc-updater}"
+read -r -a args <<<"${SSH_ORIGINAL_COMMAND:-}"
+cmd="${args[0]:-}"; arg="${args[1]:-}"
+[[ ${#args[@]} -le 2 ]] || { echo "denied" >&2; exit 1; }
+case "$cmd" in
+  status|report) [[ -z "$arg" ]] || { echo "denied" >&2; exit 1; }; exec bash "$UPDATER" "$cmd" ;;
+  approve|release)
+    [[ "$arg" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]] || { echo "denied" >&2; exit 1; }
+    logger -t orthanc-updater "hermes-gate: $cmd $arg" 2>/dev/null
+    exec bash "$UPDATER" "$cmd" "$arg" ;;
+  *) echo "denied" >&2; exit 1 ;;
+esac

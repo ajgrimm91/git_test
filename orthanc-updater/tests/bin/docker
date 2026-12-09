@@ -1,0 +1,32 @@
+#!/bin/bash
+# Fake docker for tests. State in $FAKE: containers/<name>/{image,ref,status,restarts,mounts}, images/<id>/{created,version}, tags/<ref-escaped>
+F="$FAKE"; esc(){ echo "$1" | tr '/:' '__'; }
+echo "docker $*" >> "$F/calls"
+case "$1" in
+  inspect)
+    if [[ "$2" == -f ]]; then fmt="$3"; c="$4"; else c="$2"; fmt=json; fi
+    d="$F/containers/$c"; [[ -d "$d" ]] || exit 1
+    case "$fmt" in
+      json) echo '[{"Name":"'"$c"'"}]';;
+      *'.Config.Image'*) cat "$d/ref";;
+      *'.State.Status'*) cat "$d/status";;
+      *'.State.Health'*) cat "$d/health" 2>/dev/null;;
+      *'.RestartCount'*) cat "$d/restarts" 2>/dev/null || echo 0;;
+      *'.Mounts'*) cat "$d/mounts" 2>/dev/null;;
+      *'.Image'*) cat "$d/image";;
+    esac;;
+  image)
+    fmt="$4"; ref="$5"
+    id=$(cat "$F/tags/$(esc "$ref")" 2>/dev/null || echo "$ref")
+    [[ -d "$F/images/$id" ]] || exit 1
+    case "$fmt" in
+      *'.Id'*) echo "$id";;
+      *'.Created'*) cat "$F/images/$id/created";;
+      *version*) cat "$F/images/$id/version" 2>/dev/null || echo '<no value>';;
+    esac;;
+  pull) ref="${@: -1}"; e=$(esc "$ref"); [[ -f "$F/remote/$e" ]] || exit 1; cp "$F/remote/$e" "$F/tags/$e";;
+  tag) echo "$2" > "$F/tags/$(esc "$3")";;
+  stop) echo exited > "$F/containers/${@: -1}/status";;
+  start|restart) echo running > "$F/containers/${@: -1}/status";;
+esac
+exit 0

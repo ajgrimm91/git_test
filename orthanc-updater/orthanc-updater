@@ -1,0 +1,371 @@
+#!/bin/bash
+# orthanc-updater: safe, staged updates for Docker apps and Jellyfin plugins on Unraid.
+#
+# No AI runs here. Every change follows the rules in apps.conf and updater.conf.
+# Each update: release must be SOAK_DAYS old -> stop -> back up appdata -> update
+# through Unraid's own script -> health check -> roll back image + appdata on failure.
+#
+# Usage:
+#   orthanc-updater run            nightly run (dry-run unless MODE=live in updater.conf)
+#   orthanc-updater status         print the last status JSON
+#   orthanc-updater report         print the last human-readable report
+#   orthanc-updater approve NAME   approve the pending image for an ask-first app
+#   orthanc-updater release NAME   clear a "held" app after a rollback so it is retried
+set -uo pipefail
+
+CONF_DIR="${ORTHANC_UPDATER_CONF:-/boot/config/plugins/orthanc-updater}"
+# shellcheck disable=SC1091
+[ -f "$CONF_DIR/updater.conf" ] && . "$CONF_DIR/updater.conf"
+
+MODE="${MODE:-dry-run}"
+SOAK_DAYS="${SOAK_DAYS:-3}"
+KEEP_BACKUPS="${KEEP_BACKUPS:-3}"
+HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-300}"
+HEALTH_STABLE="${HEALTH_STABLE:-60}"
+STATE_DIR="${STATE_DIR:-/mnt/user/appdata/orthanc-updater}"
+BACKUP_DIR="${BACKUP_DIR:-/mnt/user/backups/orthanc-updater}"
+APPS_CONF="${APPS_CONF:-$CONF_DIR/apps.conf}"
+JELLYFIN_CONTAINER="${JELLYFIN_CONTAINER:-jellyfin}"
+JELLYFIN_URL="${JELLYFIN_URL:-http://127.0.0.1:8096}"
+JELLYFIN_API_KEY="${JELLYFIN_API_KEY:-}"
+NTFY_URL="${NTFY_URL:-}"              # e.g. http://127.0.0.1:8095/orthanc-updates (optional)
+NTFY_TOKEN="${NTFY_TOKEN:-}"
+DOCKER_SCRIPTS="${DOCKER_SCRIPTS:-/usr/local/emhttp/plugins/dynamix.docker.manager/scripts}"
+UNRAID_NOTIFY="${UNRAID_NOTIFY:-/usr/local/emhttp/webGui/scripts/notify}"
+NOW="${NOW:-$(date +%s)}"
+SLEEP="${SLEEP:-sleep}"
+DOCKER="${DOCKER:-docker}"
+APPDATA_RE="${APPDATA_RE:-^/mnt/(user|cache|[a-z0-9_-]+)/appdata/}"
+
+REPORT=()
+JSON_APPS="[]"
+STOP_RUN=0
+
+log()  { echo "[$(date '+%F %T')] $*"; }
+say()  { REPORT+=("$*"); log "$*"; }
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ ]]; }
+
+# ---------- version and policy helpers (pure, unit tested) ----------
+
+# Prints "patch" when old and new share major.minor, else "bigger" (or "unknown").
+version_jump() {
+  local old="${1#v}" new="${2#v}"
+  [[ -z "$old" || -z "$new" ]] && { echo unknown; return; }
+  local om on
+  om=$(echo "$old" | grep -oE '^[0-9]+\.[0-9]+') || { echo unknown; return; }
+  on=$(echo "$new" | grep -oE '^[0-9]+\.[0-9]+') || { echo unknown; return; }
+  [[ "$om" == "$on" ]] && echo patch || echo bigger
+}
+
+# decide TIER JUMP AGE_DAYS APPROVED HELD -> apply | wait-soak | needs-approval | report-only | held
+decide() {
+  local tier="$1" jump="$2" age="$3" approved="$4" held="$5"
+  [[ "$held" == 1 ]] && { echo held; return; }
+  case "$tier" in
+    report) echo report-only; return ;;
+    ask)    [[ "$approved" == 1 ]] && { echo apply; return; }; echo needs-approval; return ;;
+    patch)  if [[ "$jump" != patch && "$approved" != 1 ]]; then echo needs-approval; return; fi ;;
+    auto)   ;;
+    *)      echo report-only; return ;;
+  esac
+  # Approved items skip the soak: AJ has looked at them.
+  if [[ "$approved" != 1 && "$age" -lt "$SOAK_DAYS" ]]; then echo wait-soak; return; fi
+  echo apply
+}
+
+# ---------- state ----------
+
+state_get() { cat "$STATE_DIR/$1/$2" 2>/dev/null; }
+state_set() { mkdir -p "$STATE_DIR/$1"; printf '%s' "$3" > "$STATE_DIR/$1/$2"; }
+state_del() { rm -f "$STATE_DIR/$1/$2"; }
+
+add_json() { # name tier action current available note
+  JSON_APPS=$(jq -c --arg n "$1" --arg t "$2" --arg a "$3" --arg c "$4" --arg v "$5" --arg note "$6" \
+    '. + [{name:$n,tier:$t,action:$a,current:$c,available:$v,note:$note}]' <<<"$JSON_APPS")
+}
+
+notify() { # level subject message
+  local level="$1" subj="$2" msg="$3"
+  if [[ -x "$UNRAID_NOTIFY" ]]; then
+    "$UNRAID_NOTIFY" -e "orthanc-updater" -s "$subj" -d "$msg" -i "$level" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$NTFY_URL" ]]; then
+    local prio=default; [[ "$level" == alert ]] && prio=high
+    curl -fsS -m 10 ${NTFY_TOKEN:+-H "Authorization: Bearer $NTFY_TOKEN"} \
+      -H "Title: $subj" -H "Priority: $prio" -d "$msg" "$NTFY_URL" >/dev/null 2>&1 || true
+  fi
+}
+
+# ---------- docker helpers ----------
+
+img_label_version() { # image -> version label, if any
+  $DOCKER image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$1" 2>/dev/null | grep -v '<no value>'
+}
+img_created_epoch() {
+  local c; c=$($DOCKER image inspect -f '{{.Created}}' "$1" 2>/dev/null) || return 1
+  date -d "$c" +%s 2>/dev/null
+}
+appdata_paths() { # container -> bind-mount sources under appdata
+  $DOCKER inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$1" 2>/dev/null \
+    | grep -E "$APPDATA_RE" | sort -u
+}
+container_ok() { # container -> 0 when running, not unhealthy, not restarting
+  local st health
+  st=$($DOCKER inspect -f '{{.State.Status}}' "$1" 2>/dev/null) || return 1
+  [[ "$st" == running ]] || return 1
+  health=$($DOCKER inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$1" 2>/dev/null)
+  [[ "$health" == unhealthy ]] && return 1
+  return 0
+}
+
+health_check() { # name url -> 0 if healthy for HEALTH_STABLE seconds within HEALTH_TIMEOUT
+  local name="$1" url="$2" waited=0 good=0 rc0 rc1
+  rc0=$($DOCKER inspect -f '{{.RestartCount}}' "$name" 2>/dev/null || echo 0)
+  while (( waited < HEALTH_TIMEOUT )); do
+    if container_ok "$name" && { [[ -z "$url" || "$url" == - ]] || curl -fsS -m 10 -o /dev/null "$url"; }; then
+      (( good += 10 ))
+      if (( good >= HEALTH_STABLE )); then
+        rc1=$($DOCKER inspect -f '{{.RestartCount}}' "$name" 2>/dev/null || echo 0)
+        [[ "$rc1" == "$rc0" ]] && return 0
+        return 1
+      fi
+    else
+      good=0
+    fi
+    $SLEEP 10; (( waited += 10 ))
+  done
+  return 1
+}
+
+jf() { # method path [curl args...]
+  local m="$1" p="$2"; shift 2
+  curl -fsS -m 20 -X "$m" -H "Authorization: MediaBrowser Token=\"$JELLYFIN_API_KEY\"" "$@" "$JELLYFIN_URL$p"
+}
+jellyfin_streaming() { # -> 0 if someone is playing something
+  [[ -z "$JELLYFIN_API_KEY" ]] && return 1
+  local n; n=$(jf GET "/Sessions?activeWithinSeconds=600" | jq '[.[] | select(.NowPlayingItem != null)] | length' 2>/dev/null)
+  [[ "${n:-0}" -gt 0 ]]
+}
+
+# ---------- backup / update / rollback ----------
+
+backup_app() { # name ts -> prints backup dir
+  local name="$1" ts="$2" dir="$BACKUP_DIR/$1/$2" p
+  mkdir -p "$dir" || return 1
+  $DOCKER inspect "$name" > "$dir/container.json" || return 1
+  $DOCKER inspect -f '{{.Image}}' "$name" > "$dir/image_id" || return 1
+  $DOCKER inspect -f '{{.Config.Image}}' "$name" > "$dir/image_ref" || return 1
+  : > "$dir/paths"
+  while read -r p; do
+    [[ -z "$p" ]] && continue
+    echo "$p" >> "$dir/paths"
+  done < <(appdata_paths "$name")
+  if [[ -s "$dir/paths" ]]; then
+    tar -C / -czf "$dir/appdata.tgz" $(sed 's#^/##' "$dir/paths") || return 1
+  fi
+  echo "$dir"
+}
+
+prune_backups() {
+  local name="$1"
+  ls -1d "$BACKUP_DIR/$name"/*/ 2>/dev/null | sort | head -n -"$KEEP_BACKUPS" | while read -r d; do
+    rm -rf -- "$d"
+  done
+}
+
+restore_backup() { # name dir
+  local name="$1" dir="$2" ref old p
+  ref=$(cat "$dir/image_ref"); old=$(cat "$dir/image_id")
+  $DOCKER stop -t 60 "$name" >/dev/null 2>&1
+  if [[ -f "$dir/appdata.tgz" ]]; then
+    while read -r p; do
+      [[ -z "$p" ]] && continue; [[ "$p" =~ $APPDATA_RE ]] || continue
+      [[ -e "$p" ]] && mv -- "$p" "$p.failed-$NOW"
+    done < "$dir/paths"
+    tar -C / -xzf "$dir/appdata.tgz" || return 1
+  fi
+  $DOCKER tag "$old" "$ref" || return 1
+  "$DOCKER_SCRIPTS/rebuild_container" "$name" >/dev/null 2>&1 || $DOCKER start "$name" >/dev/null 2>&1
+}
+
+update_app() { # name tier url current available
+  local name="$1" tier="$2" url="$3" cur="$4" avail="$5" ts dir
+  ts=$(date -d "@$NOW" +%Y%m%d-%H%M%S)
+  if [[ "$MODE" != live ]]; then
+    say "DRY-RUN would update $name ($cur -> $avail)"
+    add_json "$name" "$tier" would-update "$cur" "$avail" "dry-run"
+    return 0
+  fi
+  local was_running=1
+  container_ok "$name" || was_running=0
+  $DOCKER stop -t 60 "$name" >/dev/null 2>&1
+  if ! dir=$(backup_app "$name" "$ts"); then
+    say "FAILED backup of $name, not updating it"
+    [[ $was_running == 1 ]] && $DOCKER start "$name" >/dev/null 2>&1
+    add_json "$name" "$tier" backup-failed "$cur" "$avail" ""
+    notify alert "orthanc-updater: backup failed for $name" "Not updated. Check $BACKUP_DIR."
+    STOP_RUN=1; return 1
+  fi
+  if "$DOCKER_SCRIPTS/update_container" "$name" >"$dir/update.log" 2>&1 && \
+     { [[ $was_running == 0 ]] || health_check "$name" "$url"; }; then
+    [[ $was_running == 0 ]] && $DOCKER stop "$name" >/dev/null 2>&1
+    say "UPDATED $name ($cur -> $avail)"
+    add_json "$name" "$tier" updated "$cur" "$avail" "backup $dir"
+    state_del "$name" approved
+    prune_backups "$name"
+    return 0
+  fi
+  say "FAILED health check for $name after update, rolling back"
+  if restore_backup "$name" "$dir" && health_check "$name" "$url"; then
+    say "ROLLED BACK $name to $cur; it is held until released"
+    add_json "$name" "$tier" rolled-back "$cur" "$avail" "held; backup $dir"
+    notify alert "orthanc-updater: $name rolled back" "Update to $avail failed its health check. Restored $cur and its data. Held until you release it."
+  else
+    say "ROLLBACK FAILED for $name. Needs AJ now. Backup: $dir"
+    add_json "$name" "$tier" rollback-failed "$cur" "$avail" "backup $dir"
+    notify alert "orthanc-updater: $name is DOWN" "Update and rollback both failed. Backup is in $dir."
+  fi
+  state_set "$name" held "$avail"
+  STOP_RUN=1
+  return 1
+}
+
+# ---------- Jellyfin plugins ----------
+
+jellyfin_plugins() {
+  [[ -z "$JELLYFIN_API_KEY" ]] && { say "Jellyfin plugins: skipped (no API key set)"; return; }
+  if [[ "$(state_get "$JELLYFIN_CONTAINER" held)" != "" ]]; then say "Jellyfin plugins: skipped (Jellyfin held)"; return; fi
+  local before tid
+  before=$(jf GET /Plugins | jq -r '.[] | "\(.Name) \(.Version)"' 2>/dev/null) || { say "Jellyfin plugins: API not reachable"; return; }
+  tid=$(jf GET /ScheduledTasks | jq -r '.[] | select(.Key=="PluginUpdates") | .Id' 2>/dev/null)
+  if [[ -n "$(jf GET /ScheduledTasks | jq -r '.[] | select(.Key=="PluginUpdates") | .Triggers[]?' 2>/dev/null)" ]]; then
+    say "WARNING Jellyfin's own 'Update Plugins' task still has triggers; it can update plugins without a backup"
+  fi
+  if [[ "$MODE" != live ]]; then
+    say "Jellyfin plugins installed: $(echo "$before" | paste -sd, -)"
+    return
+  fi
+  jellyfin_streaming && { say "Jellyfin plugins: someone is watching, trying tomorrow"; return; }
+  local ts dir; ts=$(date -d "@$NOW" +%Y%m%d-%H%M%S)-plugins
+  $DOCKER stop -t 60 "$JELLYFIN_CONTAINER" >/dev/null 2>&1
+  dir=$(backup_app "$JELLYFIN_CONTAINER" "$ts") || { $DOCKER start "$JELLYFIN_CONTAINER" >/dev/null; say "Jellyfin plugins: backup failed, skipped"; return; }
+  $DOCKER start "$JELLYFIN_CONTAINER" >/dev/null
+  health_check "$JELLYFIN_CONTAINER" "$JELLYFIN_URL/health" || { say "Jellyfin not healthy after backup restart"; STOP_RUN=1; return; }
+  [[ -n "$tid" ]] && jf POST "/ScheduledTasks/Running/$tid" >/dev/null 2>&1
+  local i; for i in $(seq 1 30); do
+    [[ "$(jf GET "/ScheduledTasks/$tid" | jq -r .State 2>/dev/null)" == Idle ]] && break; $SLEEP 10
+  done
+  if [[ "$(jf GET /System/Info | jq -r .HasPendingRestart 2>/dev/null)" == true ]]; then
+    $DOCKER restart -t 60 "$JELLYFIN_CONTAINER" >/dev/null
+    if health_check "$JELLYFIN_CONTAINER" "$JELLYFIN_URL/health"; then
+      say "Jellyfin plugins updated: $(jf GET /Plugins | jq -r '.[] | "\(.Name) \(.Version)"' | paste -sd, -)"
+      prune_backups "$JELLYFIN_CONTAINER"
+    else
+      say "Jellyfin unhealthy after plugin update, rolling back"
+      restore_backup "$JELLYFIN_CONTAINER" "$dir"; health_check "$JELLYFIN_CONTAINER" "$JELLYFIN_URL/health" || say "ROLLBACK FAILED for Jellyfin plugins. Backup: $dir"
+      state_set "$JELLYFIN_CONTAINER" held plugins
+      notify alert "orthanc-updater: Jellyfin plugin update rolled back" "Restored from $dir. Held."
+      STOP_RUN=1
+    fi
+  else
+    say "Jellyfin plugins: no updates"
+  fi
+}
+
+# ---------- main run ----------
+
+check_app() { # name tier url
+  local name="$1" tier="$2" url="$3" ref cur_id new_id cur_v new_v created age first jump approved held action
+  if ! $DOCKER inspect "$name" >/dev/null 2>&1; then say "$name: no such container, skipped"; return; fi
+  ref=$($DOCKER inspect -f '{{.Config.Image}}' "$name")
+  cur_id=$($DOCKER inspect -f '{{.Image}}' "$name")
+  if [[ "$tier" == report ]] && [[ "$ref" != */* && "$ref" != *:* ]]; then
+    add_json "$name" "$tier" report-only "" "" "local image"; return
+  fi
+  if ! $DOCKER pull -q "$ref" >/dev/null 2>&1; then
+    say "$name: could not check for updates ($ref)"; add_json "$name" "$tier" check-failed "" "" "$ref"; return
+  fi
+  new_id=$($DOCKER image inspect -f '{{.Id}}' "$ref" 2>/dev/null)
+  cur_v=$(img_label_version "$cur_id"); new_v=$(img_label_version "$new_id")
+  [[ -z "$cur_v" ]] && cur_v=${cur_id:7:12}; [[ -z "$new_v" ]] && new_v=${new_id:7:12}
+  if [[ "$MODE" != live && -n "$url" && "$url" != - ]] && ! curl -fsS -m 10 -o /dev/null "$url"; then
+    say "WARNING $name health URL $url does not answer; fix apps.conf before going live"
+  fi
+  if [[ "$new_id" == "$cur_id" ]]; then
+    add_json "$name" "$tier" up-to-date "$cur_v" "$cur_v" ""; state_del "$name" first_seen; return
+  fi
+  # Release age: image build date, or when we first saw it if the build date is missing or odd.
+  first=$(state_get "$name" first_seen_id)
+  if [[ "$first" != "$new_id" ]]; then state_set "$name" first_seen_id "$new_id"; state_set "$name" first_seen "$NOW"; fi
+  created=$(img_created_epoch "$new_id"); [[ -z "$created" || "$created" -lt 1420070400 ]] && created=$(state_get "$name" first_seen)
+  age=$(( (NOW - created) / 86400 ))
+  jump=$(version_jump "$cur_v" "$new_v")
+  approved=0; [[ "$(state_get "$name" approved)" == "$new_id" ]] && approved=1
+  held=0; [[ -n "$(state_get "$name" held)" ]] && held=1
+  state_set "$name" pending "$new_id"
+  action=$(decide "$tier" "$jump" "$age" "$approved" "$held")
+  if [[ "$action" == apply && "$name" == "$JELLYFIN_CONTAINER" ]] && jellyfin_streaming; then action=wait-streaming; fi
+  if [[ "$action" == apply && $STOP_RUN == 1 ]]; then action=wait-earlier-failure; fi
+  case "$action" in
+    apply) update_app "$name" "$tier" "$url" "$cur_v" "$new_v" ;;
+    *) say "$name: $cur_v -> $new_v available, $action (release ${age}d old)"
+       add_json "$name" "$tier" "$action" "$cur_v" "$new_v" "release ${age}d old" ;;
+  esac
+}
+
+cmd_run() {
+  command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
+  mkdir -p "$STATE_DIR"
+  exec 9>"$STATE_DIR/.lock"; flock -n 9 || { echo "already running" >&2; exit 1; }
+  say "orthanc-updater run ($MODE) $(date -d "@$NOW" '+%F %T')"
+  [[ -x "$DOCKER_SCRIPTS/update_container" ]] || say "WARNING Unraid update_container script not found at $DOCKER_SCRIPTS"
+  [[ -x "$DOCKER_SCRIPTS/rebuild_container" ]] || say "WARNING Unraid rebuild_container script not found; rollback will only restart the container"
+  local name tier url jf_line=""
+  while read -r name tier url; do
+    [[ -z "$name" || "$name" == \#* ]] && continue
+    valid_name "$name" || continue
+    if [[ "$name" == "$JELLYFIN_CONTAINER" ]]; then jf_line="$name $tier $url"; continue; fi
+    check_app "$name" "$tier" "${url:--}"
+  done < "$APPS_CONF"
+  # Jellyfin last, after everything else went fine.
+  if [[ -n "$jf_line" ]]; then
+    read -r name tier url <<<"$jf_line"
+    check_app "$name" "$tier" "${url:--}"
+    [[ $STOP_RUN == 0 ]] && jellyfin_plugins
+  fi
+  printf '%s\n' "${REPORT[@]}" > "$STATE_DIR/report.txt"
+  jq -n --arg mode "$MODE" --argjson at "$NOW" --argjson apps "$JSON_APPS" \
+    '{mode:$mode, finished_at:$at, apps:$apps}' > "$STATE_DIR/status.json"
+  local n_upd n_wait
+  n_upd=$(jq '[.[]|select(.action=="updated")]|length' <<<"$JSON_APPS")
+  n_wait=$(jq '[.[]|select(.action=="needs-approval")]|length' <<<"$JSON_APPS")
+  if (( n_upd + n_wait > 0 )) && [[ $STOP_RUN == 0 ]]; then
+    notify normal "orthanc-updater: $n_upd updated, $n_wait waiting for you" "$(printf '%s\n' "${REPORT[@]}" | tail -n +2 | head -20)"
+  fi
+}
+
+cmd_approve() {
+  local name="${1:-}" pending
+  valid_name "$name" || { echo "bad name" >&2; exit 2; }
+  grep -qE "^$name[[:space:]]" "$APPS_CONF" || { echo "unknown app" >&2; exit 2; }
+  pending=$(state_get "$name" pending)
+  [[ -n "$pending" ]] || { echo "nothing pending for $name" >&2; exit 2; }
+  state_set "$name" approved "$pending"
+  echo "approved $name ${pending:7:12}; it updates at the next run"
+}
+
+cmd_release() {
+  local name="${1:-}"
+  valid_name "$name" || { echo "bad name" >&2; exit 2; }
+  state_del "$name" held; echo "released $name"
+}
+
+case "${1:-}" in
+  run)     cmd_run ;;
+  status)  cat "$STATE_DIR/status.json" 2>/dev/null || echo '{}' ;;
+  report)  cat "$STATE_DIR/report.txt" 2>/dev/null ;;
+  approve) cmd_approve "${2:-}" ;;
+  release) cmd_release "${2:-}" ;;
+  __lib)   : ;;   # sourced by tests
+  *) sed -n '2,15p' "$0"; exit 2 ;;
+esac
