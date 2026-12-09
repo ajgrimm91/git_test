@@ -1,0 +1,11 @@
+# /boot/config/plugins/orthanc-updater/updater.conf  (chmod 600)
+MODE=dry-run            # change to live after AJ has seen a dry-run report
+SOAK_DAYS=3
+KEEP_BACKUPS=3
+STATE_DIR=/mnt/user/appdata/orthanc-updater
+BACKUP_DIR=/mnt/user/backups/orthanc-updater
+JELLYFIN_CONTAINER=jellyfin
+JELLYFIN_URL=http://127.0.0.1:8096
+JELLYFIN_API_KEY=       # Jellyfin > Dashboard > API Keys > "orthanc-updater"
+NTFY_URL=http://127.0.0.1:8095/orthanc-updates
+NTFY_TOKEN=             # ntfy access token with write access to orthanc-updates

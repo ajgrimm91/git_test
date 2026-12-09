@@ -1,0 +1,3 @@
+#!/bin/bash
+F="$FAKE"; c="$1"; d="$F/containers/$c"; e=$(cat "$d/ref" | tr '/:' '__')
+cat "$F/tags/$e" > "$d/image"; echo running > "$d/status"; echo "rebuild_container $c" >> "$F/calls"
