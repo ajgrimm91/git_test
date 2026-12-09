@@ -47,6 +47,7 @@ setup; img sha256:aaa "$OLD" 1.0.0; img sha256:bbb "$OLD" 1.0.1; app sonarr auto
 bash "$U" run >/dev/null
 ok "auto updated"          '[[ $(cat $FAKE/containers/sonarr/image) == sha256:bbb ]]'
 ok "backup made"           'ls $BACKUP_DIR/sonarr/*/appdata.tgz >/dev/null 2>&1'
+ok "rollback image tagged" 'ls $FAKE/tags/ | grep -q "orthanc-updater-rollback_sonarr"'
 ok "status json updated"   '[[ $(jq -r ".apps[0].action" $STATE_DIR/status.json) == updated ]]'
 
 # 2. fresh release waits for soak

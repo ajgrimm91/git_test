@@ -26,6 +26,7 @@ case "$1" in
     esac;;
   pull) ref="${@: -1}"; e=$(esc "$ref"); [[ -f "$F/remote/$e" ]] || exit 1; cp "$F/remote/$e" "$F/tags/$e";;
   tag) echo "$2" > "$F/tags/$(esc "$3")";;
+  rmi) rm -f "$F/tags/$(esc "$2")";;
   stop) echo exited > "$F/containers/${@: -1}/status";;
   start|restart) echo running > "$F/containers/${@: -1}/status";;
 esac

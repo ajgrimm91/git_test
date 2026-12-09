@@ -155,6 +155,8 @@ backup_app() { # name ts -> prints backup dir
   $DOCKER inspect "$name" > "$dir/container.json" || return 1
   $DOCKER inspect -f '{{.Image}}' "$name" > "$dir/image_id" || return 1
   $DOCKER inspect -f '{{.Config.Image}}' "$name" > "$dir/image_ref" || return 1
+  # Keep the old image tagged so "delete dangling images" jobs can't remove our rollback target.
+  $DOCKER tag "$(cat "$dir/image_id")" "orthanc-updater-rollback/$(echo "$name" | tr 'A-Z' 'a-z'):$2" || return 1
   : > "$dir/paths"
   while read -r p; do
     [[ -z "$p" ]] && continue
@@ -169,6 +171,7 @@ backup_app() { # name ts -> prints backup dir
 prune_backups() {
   local name="$1"
   ls -1d "$BACKUP_DIR/$name"/*/ 2>/dev/null | sort | head -n -"$KEEP_BACKUPS" | while read -r d; do
+    $DOCKER rmi "orthanc-updater-rollback/$(echo "$name" | tr 'A-Z' 'a-z'):$(basename "$d")" >/dev/null 2>&1
     rm -rf -- "$d"
   done
 }
