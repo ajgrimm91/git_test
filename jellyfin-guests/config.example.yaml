@@ -1,0 +1,59 @@
+# Copy to config.yaml and fill in. Never commit the real config.yaml (it holds API keys).
+
+# Leave true until you've read a few cleanup runs in the logs. While true, nothing is deleted.
+dry_run: true
+
+# Public base URL where guestkeeper's web page is reachable (put it behind your reverse proxy).
+# Abandon links in emails point here.
+public_url: https://guestkeeper.example.com
+# Long random string; used to sign abandon links. e.g. `openssl rand -hex 32`
+secret: CHANGE-ME
+
+jellyfin:
+  url: http://jellyfin:8096
+  api_key: CHANGE-ME          # Dashboard > API Keys
+jellyseerr:
+  url: http://jellyseerr:5055
+  api_key: CHANGE-ME          # Jellyseerr > Settings > General > API Key
+radarr:
+  url: http://radarr:7878
+  api_key: CHANGE-ME
+sonarr:
+  url: http://sonarr:8989
+  api_key: CHANGE-ME
+
+# Exact Jellyfin library names guests may see. Everything else is hidden.
+allowed_libraries:
+  - Movies
+  - TV Shows
+
+library_scan_minutes: 2        # Jellyfin "Scan Media Library" interval
+slow_download_minutes: 60      # warn the guest if the ETA is longer than this
+watched_retention_days: 7      # delete this long after the requester finished watching
+unwatched_retention_days: 30   # delete this long after it arrived if never finished
+
+# Jellyseerr permission bits for guests: REQUEST (32) + AUTO_APPROVE (128).
+# Use 32 alone if you'd rather approve every request yourself.
+jellyseerr_permissions: 160
+
+smtp:
+  host: smtp.example.com
+  port: 587
+  starttls: true
+  username: CHANGE-ME
+  password: CHANGE-ME
+  from_addr: "Home Media <media@example.com>"
+
+guests:
+  - username: parents
+    display_name: "Mom & Dad"
+    email: parents@example.com
+  - username: kels-parents
+    display_name: "Kels's parents"
+    email: kels-parents@example.com
+  - username: shay
+    display_name: Shay
+    email: shay@example.com
+  - username: megan
+    display_name: Megan
+    email: megan@example.com

@@ -1,0 +1,26 @@
+# Adds Jellyseerr (requests) and guestkeeper (users, cleanup, slow-download alerts)
+# next to your existing Jellyfin / Radarr / Sonarr. Put this on the same Docker
+# network as them (or change the URLs in config.yaml to host:port).
+services:
+  jellyseerr:
+    image: fallenbagel/jellyseerr:latest
+    container_name: jellyseerr
+    environment:
+      - TZ=America/Chicago
+    volumes:
+      - ./jellyseerr:/app/config
+    ports:
+      - "5055:5055"
+    restart: unless-stopped
+
+  guestkeeper:
+    build: ./guestkeeper
+    container_name: guestkeeper
+    volumes:
+      - ./config.yaml:/config/config.yaml:ro
+      - ./guestkeeper-data:/data
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+    depends_on:
+      - jellyseerr
