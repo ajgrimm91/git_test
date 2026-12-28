@@ -32,6 +32,8 @@ if ($p === '/api/v1/request') {
     echo json_encode(['pageInfo' => ['results' => count($out)], 'results' => array_slice($out, $q['skip'], $q['take'])]);
 } elseif (preg_match('~^/api/v3/(movie|series)/(\d+)$~', $p, $m)) {
     echo json_encode(['title' => "T$m[2]", 'tmdbId' => (int) $m[2], 'tvdbId' => (int) $m[2], 'added' => $ago($t[$m[2]][3])]);
+} elseif ($p === '/api/v3/system/status') {
+    echo '{"version":"1"}';
 } elseif ($p === '/Users') {
     echo json_encode([['Id' => 'g'], ['Id' => 'aj']]);
 } elseif ($p === '/Items') {

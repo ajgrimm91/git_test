@@ -4,7 +4,7 @@ cd "$(dirname "$0")" || exit 1
 tmp=$(mktemp -d); port=18099
 export MOCK_DELETES=$tmp/deletes GC_SETTINGS=$tmp/settings.json GC_LOG=$tmp/removed.log GC_SEERR_PORT=$port
 export no_proxy=127.0.0.1
-echo "{\"main\":{\"apiKey\":\"k\"},\"jellyfin\":{\"port\":$port,\"apiKey\":\"k\"},\"radarr\":[{\"id\":0,\"port\":$port,\"apiKey\":\"k\"}],\"sonarr\":[{\"id\":0,\"port\":$port,\"apiKey\":\"k\"}]}" > "$GC_SETTINGS"
+echo "{\"main\":{\"apiKey\":\"k\"},\"jellyfin\":{\"ip\":\"127.0.0.1\",\"port\":$port,\"apiKey\":\"k\"},\"radarr\":[{\"id\":0,\"hostname\":\"127.0.0.1\",\"port\":$port,\"apiKey\":\"k\"}],\"sonarr\":[{\"id\":0,\"hostname\":\"127.0.0.1\",\"port\":$port,\"apiKey\":\"k\"}]}" > "$GC_SETTINGS"
 start() { php -S 127.0.0.1:$port mock.php >/dev/null 2>&1 & srv=$!; sleep 1; }
 stop() { kill $srv; wait $srv 2>/dev/null; }
 fail=0
@@ -19,7 +19,7 @@ check "live run deletes only those" "$(sort "$MOCK_DELETES" | xargs)" "/api/v1/m
 check "live run logs three removals" "$(wc -l < "$GC_LOG" | xargs)" "3"
 stop
 export MOCK_EMPTY=1; start
-check "no requests is a clean no-op" "$(GC_LIVE=1 php ../guest_cleanup.php)" "LIVE: 0 requested titles, 0 guest-only and downloaded"
+check "no requests is a clean no-op" "$(GC_LIVE=1 php ../guest_cleanup.php)" "LIVE: 0 requested titles, 0 guest-only and downloaded. Seerr, Radarr, Sonarr and Jellyfin all answered."
 stop
 GC_LIVE=1 php ../guest_cleanup.php >/dev/null; check "Seerr down exits 1" "$?" "1"
 rm -rf "$tmp"; exit $fail

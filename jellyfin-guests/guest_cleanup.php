@@ -11,7 +11,6 @@ const WATCHED_DAYS = 7;
 const UNWATCHED_DAYS = 30;
 const MAX_DELETES = 10;        // per run, so a fault can't empty the library
 const KEEP_USERS = [];         // Seerr names to treat as household, not guests
-const HOST = '127.0.0.1';
 
 const ADMIN = 2;               // Seerr permission bit
 const DAY = 86400;
@@ -35,8 +34,17 @@ function call(array $svc, string $path, array $query = [], string $method = 'GET
     return $data;
 }
 
-function service(string $name, $port, string $prefix, string $auth): array {
-    return ['name' => $name, 'url' => 'http://' . HOST . ":$port$prefix", 'auth' => $auth];
+function service(string $name, string $host, $port, string $prefix, string $auth): array {
+    return ['name' => $name, 'url' => 'http://' . address($host) . ":$port$prefix", 'auth' => $auth];
+}
+
+// Seerr knows Radarr and Sonarr by container name, which only resolves inside Docker.
+function address(string $host): string {
+    if (filter_var($host, FILTER_VALIDATE_IP)) return $host;
+    $format = '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}';
+    $ip = strtok(trim((string) shell_exec('docker inspect -f ' . escapeshellarg($format) . ' ' . escapeshellarg($host) . ' 2>/dev/null')), ' ');
+    if (!filter_var($ip, FILTER_VALIDATE_IP)) throw new RuntimeException("can't find the address of container $host");
+    return $ip;
 }
 
 function when($s): ?int {
@@ -92,7 +100,7 @@ function notifyAj(string $subject, string $text, string $level): void {
 function run(string $settingsFile, string $logFile, bool $live): void {
     $cfg = json_decode((string) @file_get_contents($settingsFile), true);
     if (!$cfg) throw new RuntimeException("can't read $settingsFile");
-    $seerr = service('seerr', getenv('GC_SEERR_PORT') ?: 5055, '/api/v1', 'X-Api-Key: ' . $cfg['main']['apiKey']);
+    $seerr = service('seerr', '127.0.0.1', getenv('GC_SEERR_PORT') ?: 5055, '/api/v1', 'X-Api-Key: ' . $cfg['main']['apiKey']);
 
     $byMedia = [];
     $skip = 0;
@@ -102,15 +110,22 @@ function run(string $settingsFile, string $logFile, bool $live): void {
         $skip += 100;
     } while ($skip < $page['pageInfo']['results']);
 
+    // Check every connection on every run, so a broken one is noticed before it's needed.
+    $jf = service('jellyfin', $cfg['jellyfin']['ip'], $cfg['jellyfin']['port'], rtrim($cfg['jellyfin']['urlBase'] ?? '', '/'),
+        'Authorization: MediaBrowser Token="' . $cfg['jellyfin']['apiKey'] . '"');
+    $users = array_column(call($jf, '/Users'), 'Id');
+    $arrs = [];
+    foreach (['radarr', 'sonarr'] as $kind) {
+        foreach ($cfg[$kind] as $s) {
+            $arrs[$kind][$s['id']] = service($kind, $s['hostname'], $s['port'], rtrim($s['baseUrl'] ?? '', '/') . '/api/v3', 'X-Api-Key: ' . $s['apiKey']);
+            call($arrs[$kind][$s['id']], '/system/status');
+        }
+    }
+
     // Only titles that every requester is a guest for, and that have arrived (4 = partly, 5 = fully).
     $todo = array_filter($byMedia, fn($reqs) => count(array_filter($reqs, 'isGuest')) === count($reqs)
         && in_array($reqs[0]['media']['status'] ?? 0, [4, 5], true));
-    echo $live ? 'LIVE' : 'DRY RUN', ': ', count($byMedia), ' requested titles, ', count($todo), " guest-only and downloaded\n";
-    if (!$todo) return;                         // the usual case: one web request and done
-
-    $jf = service('jellyfin', $cfg['jellyfin']['port'], rtrim($cfg['jellyfin']['urlBase'] ?? '', '/'),
-        'Authorization: MediaBrowser Token="' . $cfg['jellyfin']['apiKey'] . '"');
-    $users = array_column(call($jf, '/Users'), 'Id');
+    echo $live ? 'LIVE' : 'DRY RUN', ': ', count($byMedia), ' requested titles, ', count($todo), " guest-only and downloaded. Seerr, Radarr, Sonarr and Jellyfin all answered.\n";
     $deleted = 0;
 
     foreach ($todo as $reqs) {
@@ -119,12 +134,11 @@ function run(string $settingsFile, string $logFile, bool $live): void {
         try {
             $kind = $media['mediaType'] === 'movie' ? 'radarr' : 'sonarr';
             $path = $kind === 'radarr' ? '/movie/' : '/series/';
-            $server = array_values(array_filter($cfg[$kind], fn($s) => $s['id'] === ($media['serviceId'] ?? null)))[0] ?? null;
-            if (!$server || empty($media['externalServiceId']) || empty($media['jellyfinMediaId'])) {
+            $arr = $arrs[$kind][$media['serviceId'] ?? -1] ?? null;
+            if (!$arr || empty($media['externalServiceId']) || empty($media['jellyfinMediaId'])) {
                 echo "keep $label: not fully linked to $kind and Jellyfin\n";
                 continue;
             }
-            $arr = service($kind, $server['port'], rtrim($server['baseUrl'] ?? '', '/') . '/api/v3', 'X-Api-Key: ' . $server['apiKey']);
             $item = call($arr, $path . $media['externalServiceId']);
             $label = $item['title'] ?? $label;
             $idKey = $kind === 'radarr' ? 'tmdbId' : 'tvdbId';

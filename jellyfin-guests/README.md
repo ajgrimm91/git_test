@@ -5,7 +5,7 @@ Removes movies and shows that only guests requested in Seerr:
 - 7 days after a guest who requested it finished it, or
 - 30 days after it arrived or was last watched, if nobody finished it.
 
-It is one PHP file that runs once a day on orthanc (Unraid) as the User Script `guest_cleanup`, then exits. There is no container, and it installs nothing. When there are no guest requests it makes a single web request and stops.
+It is one PHP file that runs once a day on orthanc (Unraid) as the User Script `guest_cleanup`, then exits. There is no container, and it installs nothing. With no guest titles to check, a run is about seven small web requests on orthanc itself. It checks that Seerr, Radarr, Sonarr and Jellyfin all answer, and sends an Unraid notification if one doesn't.
 
 A guest is any Seerr user who isn't an admin. To treat a non-admin account as household, add its name to `KEEP_USERS`.
 
