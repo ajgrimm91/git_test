@@ -6,7 +6,7 @@
 // Runs once a day as an Unraid User Script, then exits. No container, no extra packages.
 // API keys are read from Seerr's own settings at run time, so none are stored here.
 
-const LIVE = false;            // false = only report. true = really delete.
+const LIVE = true;             // false = only report. true = really delete.
 const WATCHED_DAYS = 7;
 const UNWATCHED_DAYS = 30;
 const MAX_DELETES = 10;        // per run, so a fault can't empty the library

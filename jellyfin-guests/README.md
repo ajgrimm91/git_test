@@ -11,7 +11,7 @@ A guest is any Seerr user who isn't an admin. To treat a non-admin account as ho
 
 A title is always kept if anyone who isn't a guest also requested it, if it was in Radarr or Sonarr before the guest asked, if anyone was partway through it in the last 30 days (for the 7-day rule), or if any lookup fails.
 
-`LIVE` at the top of the script is `false` until AJ turns deletion on. While it is `false`, the log says what would be deleted. When live, it removes at most 10 titles per run, sends an Unraid notification for each, and records them in `removed.log` beside the script.
+`LIVE` at the top of the script turns deletion on. Set it to `false` to only log what would be deleted. When live, it removes at most 10 titles per run, sends an Unraid notification for each, and records them in `removed.log` beside the script.
 
 API keys are read from Seerr's `settings.json` at run time. Don't add any to this repo.
 
